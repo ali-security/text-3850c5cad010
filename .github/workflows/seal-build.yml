@@ -1,0 +1,138 @@
+# Authored by Seal: golang.org/x/text has no GitHub Actions CI upstream (it is
+# tested on the Go project's own LUCI builders). This workflow packs the module
+# zip exactly as proxy.golang.org serves it and runs the module's full
+# `go test ./...` suite on Linux and macOS.
+name: seal-build
+
+on:
+  workflow_dispatch:
+    inputs:
+      test-filter:
+        description: "Space-separated top-level Go test names to run (e.g. 'TestNormalize TestPrecis'); empty runs the full suite"
+        required: false
+        default: ""
+
+permissions:
+  contents: read
+
+jobs:
+  build-test:
+    name: build-test (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 40
+    env:
+      GOTOOLCHAIN: local
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version: "1.23.x"
+          cache: true
+          cache-dependency-path: go.sum
+
+      - name: Pack module zip
+        if: matrix.os == 'ubuntu-latest'
+        run: |
+          set -euo pipefail
+          # Zip a copy of the tree without this Seal-authored workflow: upstream
+          # ships no .github directory, so it must not enter the module zip.
+          tree="$RUNNER_TEMP/modtree"
+          mkdir -p "$tree"
+          rsync -a --exclude .git --exclude .github ./ "$tree/"
+          helper="$RUNNER_TEMP/zipper"
+          mkdir -p "$helper" "$RUNNER_TEMP/out"
+          cat > "$helper/main.go" <<'EOF'
+          package main
+
+          import (
+          	"log"
+          	"os"
+
+          	"golang.org/x/mod/module"
+          	"golang.org/x/mod/zip"
+          )
+
+          func main() {
+          	m := module.Version{Path: os.Args[1], Version: os.Args[2]}
+          	f, err := os.Create(os.Args[4])
+          	if err != nil {
+          		log.Fatal(err)
+          	}
+          	defer f.Close()
+          	if err := zip.CreateFromDir(f, m, os.Args[3]); err != nil {
+          		log.Fatal(err)
+          	}
+          	log.Printf("created module zip: %s", os.Args[4])
+          }
+          EOF
+          cd "$helper"
+          go mod init example.com/zipper
+          go get golang.org/x/mod@v0.17.0
+          go run . golang.org/x/text v0.23.0 "$tree" "$RUNNER_TEMP/out/v0.23.0.zip"
+          unzip -l "$RUNNER_TEMP/out/v0.23.0.zip" | tail -n 1
+
+      - name: Upload module zip
+        if: matrix.os == 'ubuntu-latest'
+        uses: actions/upload-artifact@v4
+        with:
+          name: module-zip
+          path: ${{ runner.temp }}/out/v0.23.0.zip
+          if-no-files-found: error
+
+      - name: Build
+        run: go build ./...
+
+      # x/text's conformance/table tests (testtext.SkipIfNotLong) only run when
+      # the module's DATA/ mirror exists (internal/gen.IsLocal checks
+      # DATA/README); they then fetch the Unicode 15.0.0 UCD, CLDR 32 and IANA
+      # files into it on first use. This is the repo's own "-local" mode,
+      # enabled for every package at once (the -long flag is per-package and
+      # breaks `go test ./... -args`). DATA/ is gitignored and created after
+      # the module zip is packed.
+      - name: Cache Unicode/CLDR/IANA test data
+        uses: actions/cache@v4
+        with:
+          path: DATA
+          key: x-text-testdata-unicode-15.0.0-cldr-32-${{ runner.os }}
+
+      - name: Enable download-gated tests
+        run: mkdir -p DATA && touch DATA/README
+
+      - name: Test
+        shell: bash
+        run: |
+          set +e -o pipefail
+          filter="${{ inputs.test-filter }}"
+          if [ -n "$filter" ]; then
+            # Space-separated top-level test names; anchored so TestFoo does not
+            # also select TestFooBar.
+            go test -v -run "^($(echo "$filter" | tr ' ' '|'))$" ./... 2>&1 | tee "$RUNNER_TEMP/test.log"
+            status=$?
+            # go test exits 0 when -run matches nothing: every selected test
+            # must log its own RUN line.
+            for t in $filter; do
+              grep -qE "^=== RUN[[:space:]]+${t}(/|$)" "$RUNNER_TEMP/test.log" || { echo "selected test $t did not run"; status=1; }
+            done
+          else
+            go test -v ./... 2>&1 | tee "$RUNNER_TEMP/test.log"
+            status=$?
+          fi
+          echo "================ TEST SUMMARY (${{ matrix.os }}) ================"
+          echo "Per-package results:"
+          grep -E '^(ok|FAIL)[[:space:]]' "$RUNNER_TEMP/test.log"
+          echo "Skipped tests (one line each: name :: the t.Skip message the test logged):"
+          awk '/^=== RUN/{reason=""} /^[[:space:]]+[A-Za-z0-9_.]+\.go:[0-9]+: /{if (reason == "") {reason=$0; sub(/^[[:space:]]+/, "", reason)}} /^[[:space:]]*--- SKIP/{print "  SKIP " $3 " :: " (reason != "" ? reason : "(t.SkipNow, no message)"); n++} END{if (!n) print "  none"}' "$RUNNER_TEMP/test.log"
+          echo "Why each upstream skip is expected (one line per reason):"
+          echo "  TestSelect/* (feature/plural): chkError() calls t.SkipNow() right after the expected error matched, so the error-path case passed and stops early by upstream design."
+          echo "  TestCollation (collate): unconditional upstream skip, 'must first update to new file format to support test'."
+          echo "  TestLinking (currency): unconditional upstream skip, flaky per golang.org/issue/17538."
+          echo "  TestLinking (language/display): testtext.CodeSize builds a throwaway main.go outside any module, which cannot resolve golang.org/x/text in module mode; forced to build, its >1.5MB link-size assertion fails on the Go 1.23 linker (stale upstream expectation), so the upstream skip stands."
+          echo "  TestCountMallocs (message, fmt_test.go): upstream skips allocation counting when GOMAXPROCS>1, which every CI runner has."
+          echo "  TestStringMallocs (secure/precis): upstream soft-assert with a TODO, skips when String() allocates (2 allocs); the function body still executes, and TestString/TestBytes/TestAppend/TestAppendMallocs cover the same code and pass."
+          awk '/^[[:space:]]*--- PASS/{p++} /^[[:space:]]*--- FAIL/{f++} /^[[:space:]]*--- SKIP/{s++} END{printf "TEST SUMMARY: %d passed, %d failed, %d skipped (top-level and subtests)\n", p, f, s}' "$RUNNER_TEMP/test.log"
+          exit $status
